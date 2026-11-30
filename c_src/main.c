@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include "sqlite3.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -31,6 +32,18 @@
 
 #define ID_ROM_OPEN        4001
 
+// Keyboard remap IDs
+#define ID_KEY_REMAP_A        5001
+#define ID_KEY_REMAP_B        5002
+#define ID_KEY_REMAP_L        5003
+#define ID_KEY_REMAP_R        5004
+#define ID_KEY_REMAP_START    5005
+#define ID_KEY_REMAP_SELECT   5006
+#define ID_KEY_REMAP_UP       5007
+#define ID_KEY_REMAP_DOWN     5008
+#define ID_KEY_REMAP_LEFT     5009
+#define ID_KEY_REMAP_RIGHT    5010
+
 #include "arm.h"
 #include "arm_mem.h"
 #include "io.h"
@@ -41,9 +54,7 @@
 #define GBA_HEIGHT 160
 #define SCALE      3   // Window will open at 720x480
 
-
-// Controller Mappings best stored as enum eg.
-
+// Controller Mappings stored as enum
 typedef enum {
     GBA_BIND_A = 0,
     GBA_BIND_B,
@@ -82,57 +93,42 @@ static const char *pad_bind_labels[GBA_BIND_COUNT] = {
     "Select", "D-Pad Up", "D-Pad Down", "D-Pad Left", "D-Pad Right"
 };
 
+// Default keyboard bindings
+static SDL_Keycode key_mappings[GBA_BIND_COUNT] = {
+    SDLK_z,      // GBA A
+    SDLK_x,      // GBA B
+    SDLK_q,      // GBA L
+    SDLK_e,      // GBA R
+    SDLK_RETURN, // Start
+    SDLK_LSHIFT, // Select
+    SDLK_UP,     // D-Pad Up
+    SDLK_DOWN,   // D-Pad Down
+    SDLK_LEFT,   // D-Pad Left
+    SDLK_RIGHT   // D-Pad Right
+};
+
 // State for active remapping
 static bool is_remapping = false;
 static int remap_target_index = -1;
 
+static bool is_key_remapping = false;
+static int key_remap_target_index = -1;
+
 // Active gamepad pointer
 static SDL_GameController *active_controller = NULL;
 
-// Saves each of the 10 mappings to controller_config.txt
-static void save_controller_mapping(void) {
-    FILE *f = fopen("controller_config.txt", "w");
-    if (!f) {
-        printf("[Config] Warning: Could not save controller_config.txt\n");
-        return;
-    }
-
-    for (int i = 0; i < GBA_BIND_COUNT; i++) {
-        fprintf(f, "%s=%d\n", pad_bind_keys[i], pad_mappings[i]);
-    }
-
-    fclose(f);
-    printf("[Config] Controller mappings saved to controller_config.txt\n");
-}
-
-// Loads the mappings from controller_config.txt if the file exists
-static void load_controller_mapping(void) {
-    FILE *f = fopen("controller_config.txt", "r");
-    if (!f) {
-        printf("[Config] No controller_config.txt found. Using default mappings.\n");
-        return;
-    }
-
-    char line[64];
-    while (fgets(line, sizeof(line), f)) {
-        char key[32];
-        int val = -1;
-        if (sscanf(line, "%31[^=]=%d", key, &val) == 2) {
-            for (int i = 0; i < GBA_BIND_COUNT; i++) {
-                if (strcmp(key, pad_bind_keys[i]) == 0) {
-                    pad_mappings[i] = val;
-                    break;
-                }
-            }
-        }
-    }
-
-    fclose(f);
-    printf("[Config] Loaded custom controller mappings from controller_config.txt\n");
-}
+// DB Forward Declarations
+sqlite3 *setupDB(void);
+bool db_create_table(sqlite3 *db);
+bool db_insert(const char *button, sqlite3 *db, int gba_id);
+bool db_save_controller_bind(sqlite3 *db, int gba_id, int sdl_button);
+static void save_controller_mapping(sqlite3 *db);
+static void load_controller_mapping(sqlite3 *db);
+static void save_keyboard_mapping(sqlite3 *db);
+static void load_keyboard_mapping(sqlite3 *db);
 
 #ifdef _WIN32
-// searches for connected gamepads and opens the first one
+// Searches for connected gamepads and opens the first one
 static void configure_controller(HWND hwnd) {
     int count = SDL_NumJoysticks();
 
@@ -140,7 +136,7 @@ static void configure_controller(HWND hwnd) {
         MessageBox(hwnd,
             "No game controllers detected!\n\n"
             "Please plug in an Xbox, PlayStation, or USB gamepad and try again.\n\n"
-            "(In the meantime, keyboard controls WASD/Arrows work!)",
+            "(In the meantime, keyboard controls work and can be customized in the Keyboard menu!)",
             "Controller Setup",
             MB_OK | MB_ICONWARNING);
         return;
@@ -178,9 +174,11 @@ static void configure_controller(HWND hwnd) {
     }
 }
 
-// Triggers remapping mode for a specific GBA button
+// Triggers remapping mode for a specific GBA controller button
 static void start_remap_button(SDL_Window *window, HWND hwnd, int bind_index) {
     (void)hwnd;
+    is_key_remapping = false;
+    key_remap_target_index = -1;
     remap_target_index = bind_index;
     is_remapping = true;
 
@@ -190,6 +188,23 @@ static void start_remap_button(SDL_Window *window, HWND hwnd, int bind_index) {
     SDL_SetWindowTitle(window, title);
 
     printf("[Remap] Waiting for controller input for GBA %s...\n",
+           pad_bind_labels[bind_index]);
+}
+
+// Triggers remapping mode for a specific GBA keyboard key
+static void start_remap_key(SDL_Window *window, HWND hwnd, int bind_index) {
+    (void)hwnd;
+    is_remapping = false;
+    remap_target_index = -1;
+    key_remap_target_index = bind_index;
+    is_key_remapping = true;
+
+    char title[128];
+    snprintf(title, sizeof(title), "GMU GBA - [PRESS ANY KEY FOR %s]",
+             pad_bind_labels[bind_index]);
+    SDL_SetWindowTitle(window, title);
+
+    printf("[Remap] Waiting for keyboard key for GBA %s...\n",
            pad_bind_labels[bind_index]);
 }
 
@@ -206,13 +221,12 @@ static void create_menu(SDL_Window *window) {
     HMENU hCtrlMenu  = CreateMenu();
     HMENU hRemapMenu = CreateMenu();
     HMENU hRomMenu   = CreateMenu();
+    HMENU hKeyMenu   = CreateMenu();
 
-    
     AppendMenu(hEmuMenu, MF_STRING, ID_1X_SPEED, "&1x Speed");
     AppendMenu(hEmuMenu, MF_STRING, ID_2X_SPEED, "&2x Speed");
     AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hEmuMenu, "&Speed");
 
-    
     AppendMenu(hCtrlMenu, MF_STRING, ID_CTRL_SETUP, "&Configure Controller...");
     AppendMenu(hCtrlMenu, MF_SEPARATOR, 0, NULL);
 
@@ -233,7 +247,20 @@ static void create_menu(SDL_Window *window) {
     AppendMenu(hCtrlMenu, MF_POPUP, (UINT_PTR)hRemapMenu, "&Remap Buttons");
     AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hCtrlMenu, "&Controller");
 
-    // 3. ROM Selection Menu
+    // Keyboard menu
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_A,      "&A");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_B,      "&B");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_L,      "&Left shoulder");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_R,      "&Right Shoulder");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_START,  "&Start");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_SELECT, "&Select");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_UP,     "&Up");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_DOWN,   "&Down");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_LEFT,   "&Left");
+    AppendMenu(hKeyMenu, MF_STRING, ID_KEY_REMAP_RIGHT,  "&Right");
+    AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hKeyMenu, "&Keyboard");
+
+    // ROM Selection Menu
     AppendMenu(hRomMenu, MF_STRING, ID_ROM_OPEN, "&Open ROM...");
     AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hRomMenu, "&Rom");
 
@@ -299,36 +326,232 @@ static bool load_bios(const char *filename) {
     return false;
 }
 
+// ============================================================================
+// SQLite DB Functions
+// ============================================================================
+
+sqlite3 *setupDB(void) {
+    sqlite3 *db;
+    int rc = sqlite3_open("mydatabase.db", &db);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "Cannot open database %s\n", sqlite3_errmsg(db));
+        return NULL;
+    }
+    return db;
+}
+
+bool db_create_table(sqlite3 *db) {
+    char *errMsg = 0;
+
+    // Keyboard bindings table
+    const char *sql_key =
+        "CREATE TABLE IF NOT EXISTS keybind("
+        "gba_id INTEGER PRIMARY KEY, "
+        "key_name VARCHAR(30));";
+    int rc = sqlite3_exec(db, sql_key, 0, 0, &errMsg);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "Could not create keybind table in DB: %s\n", errMsg);
+        sqlite3_free(errMsg);
+        return false;
+    }
+
+    // Controller bindings table
+    const char *sql_ctrl =
+        "CREATE TABLE IF NOT EXISTS controller_bind("
+        "gba_id INTEGER PRIMARY KEY, "
+        "bind_name VARCHAR(30), "
+        "sdl_button INTEGER NOT NULL);";
+    rc = sqlite3_exec(db, sql_ctrl, 0, 0, &errMsg);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "Could not create controller_bind table in DB: %s\n", errMsg);
+        sqlite3_free(errMsg);
+        return false;
+    }
+
+    return true;
+}
+
+bool db_insert(const char *button, sqlite3 *db, int gba_id) {
+    if (!db || !button || gba_id < 0 || gba_id >= GBA_BIND_COUNT) return false;
+
+    const char *sql = "INSERT OR REPLACE INTO keybind(gba_id, key_name) VALUES (?, ?);";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "Prepare failed: %s\n", sqlite3_errmsg(db));
+        return false;
+    }
+    sqlite3_bind_int(stmt, 1, gba_id);
+    sqlite3_bind_text(stmt, 2, button, -1, SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "Could not write to DB: %s\n", sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    sqlite3_finalize(stmt);
+    return true;
+}
+
+// Saves or updates a single controller button mapping in SQLite
+bool db_save_controller_bind(sqlite3 *db, int gba_id, int sdl_button) {
+    if (!db || gba_id < 0 || gba_id >= GBA_BIND_COUNT) return false;
+
+    const char *sql =
+        "INSERT OR REPLACE INTO controller_bind(gba_id, bind_name, sdl_button) "
+        "VALUES (?, ?, ?);";
+    sqlite3_stmt *stmt = NULL;
+
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "Prepare failed: %s\n", sqlite3_errmsg(db));
+        return false;
+    }
+
+    sqlite3_bind_int(stmt, 1, gba_id);
+    sqlite3_bind_text(stmt, 2, pad_bind_keys[gba_id], -1, SQLITE_STATIC);
+    sqlite3_bind_int(stmt, 3, sdl_button);
+
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "Could not write controller bind to DB: %s\n", sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        return false;
+    }
+
+    sqlite3_finalize(stmt);
+    return true;
+}
+
+// Saves all 10 controller mappings to the SQLite database
+static void save_controller_mapping(sqlite3 *db) {
+    if (!db) return;
+
+    for (int i = 0; i < GBA_BIND_COUNT; i++) {
+        db_save_controller_bind(db, i, pad_mappings[i]);
+    }
+    printf("[DB] Controller mappings saved to mydatabase.db\n");
+}
+
+// Loads controller mappings from SQLite (or seeds defaults on first run)
+static void load_controller_mapping(sqlite3 *db) {
+    if (!db) return;
+
+    const char *sql = "SELECT gba_id, sdl_button FROM controller_bind;";
+    sqlite3_stmt *stmt = NULL;
+
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "[DB] Failed to load controller mappings: %s\n", sqlite3_errmsg(db));
+        return;
+    }
+
+    int loaded_count = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        int gba_id = sqlite3_column_int(stmt, 0);
+        int sdl_button = sqlite3_column_int(stmt, 1);
+
+        if (gba_id >= 0 && gba_id < GBA_BIND_COUNT) {
+            pad_mappings[gba_id] = sdl_button;
+            loaded_count++;
+        }
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (loaded_count == 0) {
+        printf("[DB] No saved controller mappings found. Saving defaults to mydatabase.db...\n");
+        save_controller_mapping(db);
+    } else {
+        printf("[DB] Loaded %d controller mappings from mydatabase.db\n", loaded_count);
+    }
+}
+
+// Saves all 10 keyboard mappings to the SQLite keybind table
+static void save_keyboard_mapping(sqlite3 *db) {
+    if (!db) return;
+
+    for (int i = 0; i < GBA_BIND_COUNT; i++) {
+        const char *key_name = SDL_GetKeyName(key_mappings[i]);
+        db_insert(key_name, db, i);
+    }
+    printf("[DB] Keyboard mappings saved to mydatabase.db\n");
+}
+
+// Loads keyboard mappings from SQLite (or seeds defaults on first run)
+static void load_keyboard_mapping(sqlite3 *db) {
+    if (!db) return;
+
+    const char *sql = "SELECT gba_id, key_name FROM keybind;";
+    sqlite3_stmt *stmt = NULL;
+
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        fprintf(stderr, "[DB] Failed to load keyboard mappings: %s\n", sqlite3_errmsg(db));
+        return;
+    }
+
+    int loaded_count = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        int gba_id = sqlite3_column_int(stmt, 0);
+        const unsigned char *key_text = sqlite3_column_text(stmt, 1);
+
+        if (gba_id >= 0 && gba_id < GBA_BIND_COUNT && key_text) {
+            SDL_Keycode kc = SDL_GetKeyFromName((const char *)key_text);
+            if (kc != SDLK_UNKNOWN) {
+                key_mappings[gba_id] = kc;
+                loaded_count++;
+            }
+        }
+    }
+
+    sqlite3_finalize(stmt);
+
+    if (loaded_count == 0) {
+        printf("[DB] No saved keyboard mappings found. Saving defaults to mydatabase.db...\n");
+        save_keyboard_mapping(db);
+    } else {
+        printf("[DB] Loaded %d keyboard mappings from mydatabase.db\n", loaded_count);
+    }
+}
+
 int main(int argc, char *argv[]) {
+    // Setting up sqlite3 db
+    sqlite3 *db = setupDB();
+    if (!db) {
+        return 1;
+    }
+
+    if (!db_create_table(db)) {
+        sqlite3_close(db);
+        return 1;
+    }
+
     if (argc < 2) {
         printf("====================================================\n");
         printf("  GMU GBA - Game Boy Advance Emulator (In C!)       \n");
         printf("====================================================\n");
         printf("Usage: %s <rom.gba> [bios.bin]\n\n", argv[0]);
-        printf("Controls:\n");
-        printf("  D-Pad:  Arrow keys or WASD\n");
+        printf("Default Controls (customizable via Controller / Keyboard menus):\n");
+        printf("  D-Pad:  Arrow keys\n");
         printf("  A / B:  Z / X\n");
         printf("  L / R:  Q / E\n");
         printf("  Start:  Enter\n");
-        printf("  Select: Shift or Backspace\n");
+        printf("  Select: Left Shift\n");
         printf("  Quit:   Escape\n");
+        sqlite3_close(db);
         return 1;
     }
 
     const char *rom_path = argv[1];
     const char *bios_path = (argc >= 3) ? argv[2] : "gba_bios.bin";
 
-    
     arm_init();
     bios_init();
 
-   
     if (!load_rom(rom_path)) {
         arm_uninit();
+        sqlite3_close(db);
         return 1;
     }
 
-    )
     bool has_bios = load_bios(bios_path);
     key_input.w = 0x03ff; // All buttons unpressed (active-low)
     int_halt = false;
@@ -340,13 +563,15 @@ int main(int argc, char *argv[]) {
         bios_direct_boot();
     }
 
-    load_controller_mapping();
+    // Load controller & keyboard mappings from SQLite database
+    load_controller_mapping(db);
+    load_keyboard_mapping(db);
 
-   
     SDL_SetMainReady();
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
         fprintf(stderr, "SDL_Init Error: %s\n", SDL_GetError());
         arm_uninit();
+        sqlite3_close(db);
         return 1;
     }
 
@@ -405,14 +630,14 @@ int main(int argc, char *argv[]) {
             else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
                 int btn = event.cbutton.button;
 
-                // If currently in Remapping Mode grab input and store
+                // If currently in Remapping Mode grab input and store in DB
                 if (is_remapping && remap_target_index >= 0) {
                     pad_mappings[remap_target_index] = btn;
                     printf("[Remap] GBA %s is now mapped to controller button %d!\n",
                            pad_bind_labels[remap_target_index], btn);
 
-                    // Save immediately to controller_config.txt
-                    save_controller_mapping();
+                    // Save updated binding directly to mydatabase.db
+                    db_save_controller_bind(db, remap_target_index, btn);
 
                     // Reset title and state
                     SDL_SetWindowTitle(window, "GMU GBA");
@@ -473,48 +698,71 @@ int main(int argc, char *argv[]) {
                 }
             }
 
-            
             else if (event.type == SDL_KEYDOWN) {
-                switch (event.key.keysym.sym) {
-                    case SDLK_UP:    case SDLK_w: key_input.w &= ~BTN_U; break;
-                    case SDLK_DOWN:  case SDLK_s: key_input.w &= ~BTN_D; break;
-                    case SDLK_LEFT:  case SDLK_a: key_input.w &= ~BTN_L; break;
-                    case SDLK_RIGHT: case SDLK_d: key_input.w &= ~BTN_R; break;
-                    case SDLK_z:                  key_input.w &= ~BTN_A; break;
-                    case SDLK_x:                  key_input.w &= ~BTN_B; break;
-                    case SDLK_q:                  key_input.w &= ~BTN_LT; break;
-                    case SDLK_e:                  key_input.w &= ~BTN_RT; break;
-                    case SDLK_RETURN:             key_input.w &= ~BTN_STA; break;
-                    case SDLK_LSHIFT:
-                    case SDLK_BACKSPACE:          key_input.w &= ~BTN_SEL; break;
-                    case SDLK_ESCAPE:
-                        if (is_remapping) {
-                            // Pressing Escape cancels remapping mode
-                            is_remapping = false;
-                            remap_target_index = -1;
-                            SDL_SetWindowTitle(window, "GMU GBA");
-                            printf("[Remap] Remapping cancelled.\n");
-                        } else {
-                            running = false;
-                        }
-                        break;
-                    default: break;
+                SDL_Keycode sym = event.key.keysym.sym;
+
+                // If currently in Keyboard Remapping Mode, capture the key and store in DB
+                if (is_key_remapping && key_remap_target_index >= 0) {
+                    if (event.key.repeat) continue;
+
+                    if (sym == SDLK_ESCAPE) {
+                        is_key_remapping = false;
+                        key_remap_target_index = -1;
+                        SDL_SetWindowTitle(window, "GMU GBA");
+                        printf("[Remap] Keyboard remapping cancelled.\n");
+                        continue;
+                    }
+
+                    key_mappings[key_remap_target_index] = sym;
+                    const char *key_name = SDL_GetKeyName(sym);
+                    printf("[Remap] GBA %s is now mapped to key '%s'!\n",
+                           pad_bind_labels[key_remap_target_index], key_name);
+
+                    // Save updated keybinding directly to mydatabase.db
+                    db_insert(key_name, db, key_remap_target_index);
+
+                    // Reset title and state
+                    SDL_SetWindowTitle(window, "GMU GBA");
+                    is_key_remapping = false;
+                    key_remap_target_index = -1;
+                    continue;
+                }
+
+                // Normal Gameplay Keyboard Mapping
+                if      (sym == key_mappings[GBA_BIND_A])      key_input.w &= ~BTN_A;
+                else if (sym == key_mappings[GBA_BIND_B])      key_input.w &= ~BTN_B;
+                else if (sym == key_mappings[GBA_BIND_L])      key_input.w &= ~BTN_LT;
+                else if (sym == key_mappings[GBA_BIND_R])      key_input.w &= ~BTN_RT;
+                else if (sym == key_mappings[GBA_BIND_START])  key_input.w &= ~BTN_STA;
+                else if (sym == key_mappings[GBA_BIND_SELECT]) key_input.w &= ~BTN_SEL;
+                else if (sym == key_mappings[GBA_BIND_UP])     key_input.w &= ~BTN_U;
+                else if (sym == key_mappings[GBA_BIND_DOWN])   key_input.w &= ~BTN_D;
+                else if (sym == key_mappings[GBA_BIND_LEFT])   key_input.w &= ~BTN_L;
+                else if (sym == key_mappings[GBA_BIND_RIGHT])  key_input.w &= ~BTN_R;
+                else if (sym == SDLK_ESCAPE) {
+                    if (is_remapping) {
+                        is_remapping = false;
+                        remap_target_index = -1;
+                        SDL_SetWindowTitle(window, "GMU GBA");
+                        printf("[Remap] Remapping cancelled.\n");
+                    } else {
+                        running = false;
+                    }
                 }
             } else if (event.type == SDL_KEYUP) {
-                switch (event.key.keysym.sym) {
-                    case SDLK_UP:    case SDLK_w: key_input.w |= BTN_U; break;
-                    case SDLK_DOWN:  case SDLK_s: key_input.w |= BTN_D; break;
-                    case SDLK_LEFT:  case SDLK_a: key_input.w |= BTN_L; break;
-                    case SDLK_RIGHT: case SDLK_d: key_input.w |= BTN_R; break;
-                    case SDLK_z:                  key_input.w |= BTN_A; break;
-                    case SDLK_x:                  key_input.w |= BTN_B; break;
-                    case SDLK_q:                  key_input.w |= BTN_LT; break;
-                    case SDLK_e:                  key_input.w |= BTN_RT; break;
-                    case SDLK_RETURN:             key_input.w |= BTN_STA; break;
-                    case SDLK_LSHIFT:
-                    case SDLK_BACKSPACE:          key_input.w |= BTN_SEL; break;
-                    default: break;
-                }
+                if (is_key_remapping) continue;
+
+                SDL_Keycode sym = event.key.keysym.sym;
+                if      (sym == key_mappings[GBA_BIND_A])      key_input.w |= BTN_A;
+                else if (sym == key_mappings[GBA_BIND_B])      key_input.w |= BTN_B;
+                else if (sym == key_mappings[GBA_BIND_L])      key_input.w |= BTN_LT;
+                else if (sym == key_mappings[GBA_BIND_R])      key_input.w |= BTN_RT;
+                else if (sym == key_mappings[GBA_BIND_START])  key_input.w |= BTN_STA;
+                else if (sym == key_mappings[GBA_BIND_SELECT]) key_input.w |= BTN_SEL;
+                else if (sym == key_mappings[GBA_BIND_UP])     key_input.w |= BTN_U;
+                else if (sym == key_mappings[GBA_BIND_DOWN])   key_input.w |= BTN_D;
+                else if (sym == key_mappings[GBA_BIND_LEFT])   key_input.w |= BTN_L;
+                else if (sym == key_mappings[GBA_BIND_RIGHT])  key_input.w |= BTN_R;
             }
 #ifdef _WIN32
             else if (event.type == SDL_SYSWMEVENT) {
@@ -566,6 +814,46 @@ int main(int argc, char *argv[]) {
                             start_remap_button(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_RIGHT);
                             break;
 
+                        case ID_KEY_REMAP_A:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_A);
+                            break;
+
+                        case ID_KEY_REMAP_B:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_B);
+                            break;
+
+                        case ID_KEY_REMAP_L:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_L);
+                            break;
+
+                        case ID_KEY_REMAP_R:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_R);
+                            break;
+
+                        case ID_KEY_REMAP_START:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_START);
+                            break;
+
+                        case ID_KEY_REMAP_SELECT:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_SELECT);
+                            break;
+
+                        case ID_KEY_REMAP_UP:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_UP);
+                            break;
+
+                        case ID_KEY_REMAP_DOWN:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_DOWN);
+                            break;
+
+                        case ID_KEY_REMAP_LEFT:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_LEFT);
+                            break;
+
+                        case ID_KEY_REMAP_RIGHT:
+                            start_remap_key(window, event.syswm.msg->msg.win.hwnd, GBA_BIND_RIGHT);
+                            break;
+
                         case ID_1X_SPEED:
                             printf("[Speed] 1x Speed selected\n");
                             break;
@@ -609,6 +897,8 @@ int main(int argc, char *argv[]) {
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
+
+    sqlite3_close(db);
 
     arm_uninit();
     return 0;
