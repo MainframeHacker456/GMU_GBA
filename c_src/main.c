@@ -327,6 +327,96 @@ static bool load_bios(const char *filename) {
 }
 
 // ============================================================================
+// Cartridge Save (.sav) File Helpers
+// ============================================================================
+
+static char save_path[1024] = {0};
+
+static void build_save_path(const char *rom_path, char *out, size_t out_size) {
+    snprintf(out, out_size, "%s", rom_path);
+
+    const char *last_fwd = strrchr(out, '/');
+    const char *last_back = strrchr(out, '\\');
+    const char *last_sep = (last_fwd > last_back) ? last_fwd : last_back;
+    char *dot = strrchr((char *)(last_sep ? last_sep : out), '.');
+
+    if (dot) {
+        size_t prefix_len = (size_t)(dot - out);
+        if (prefix_len + 5 <= out_size) {
+            strcpy(dot, ".sav");
+        }
+    } else {
+        size_t len = strlen(out);
+        if (len + 5 <= out_size) {
+            strcat(out, ".sav");
+        }
+    }
+}
+
+static void load_save_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("[Save] No existing save file (%s). Starting fresh.\n", path);
+        return;
+    }
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+
+    if (size <= 0) {
+        fclose(f);
+        return;
+    }
+
+    if (size > 0x20000) {
+        fprintf(stderr, "[Save] Save file '%s' is larger than 128 KB; truncating.\n", path);
+        size = 0x20000;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc((size_t)size);
+    if (!buf) {
+        fclose(f);
+        return;
+    }
+
+    size_t read_bytes = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+
+    if (read_bytes > 0) {
+        save_set_data(buf, (uint32_t)read_bytes);
+        printf("[Save] Loaded %zu bytes from %s\n", read_bytes, path);
+    }
+
+    free(buf);
+}
+
+static void write_save_file(const char *path) {
+    if (!path || path[0] == '\0') return;
+
+    uint8_t *data = save_get_ptr();
+    uint32_t size = save_get_size();
+    if (!data || size == 0) return;
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        fprintf(stderr, "[Save] Error: Could not write save file '%s'\n", path);
+        return;
+    }
+
+    size_t written = fwrite(data, 1, size, f);
+    fclose(f);
+
+    if (written == size) {
+        save_dirty = false;
+        printf("[Save] Saved %u bytes to %s\n", size, path);
+    } else {
+        fprintf(stderr, "[Save] Warning: Incomplete write to '%s' (%zu/%u bytes)\n",
+                path, written, size);
+    }
+}
+
+// ============================================================================
 // SQLite DB Functions
 // ============================================================================
 
@@ -552,6 +642,11 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    save_init();
+    save_detect_type();
+    build_save_path(rom_path, save_path, sizeof(save_path));
+    load_save_file(save_path);
+
     bool has_bios = load_bios(bios_path);
     key_input.w = 0x03ff; // All buttons unpressed (active-low)
     int_halt = false;
@@ -619,6 +714,8 @@ int main(int argc, char *argv[]) {
 
     // 6. Main Emulation Loop
     bool running = true;
+    uint32_t last_save_seq = 0;
+    int save_flush_timer = 0;
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -884,8 +981,26 @@ int main(int argc, char *argv[]) {
         SDL_RenderCopy(renderer, texture, NULL, NULL);
         SDL_RenderPresent(renderer);
 
+        // Flush in-game save to .sav file ~1 second after writes settle
+        if (save_dirty) {
+            if (save_write_seq != last_save_seq) {
+                last_save_seq = save_write_seq;
+                save_flush_timer = 60;
+            } else if (save_flush_timer > 0) {
+                save_flush_timer--;
+                if (save_flush_timer == 0) {
+                    write_save_file(save_path);
+                }
+            }
+        }
+
         // Cap frame rate to ~60 FPS (16 ms per frame)
         SDL_Delay(16);
+    }
+
+    // Flush any pending save data before exit
+    if (save_dirty) {
+        write_save_file(save_path);
     }
 
     // Cleanup

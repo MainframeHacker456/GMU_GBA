@@ -47,8 +47,11 @@ void arm_writeh_s(uint32_t address, uint16_t value);
 void arm_write_s(uint32_t address, uint32_t value);
 
 extern bool save_dirty;
-uint8_t* save_get_ptr();
-uint32_t save_get_size();
+extern uint32_t save_write_seq;
+void save_init(void);
+void save_detect_type(void);
+uint8_t* save_get_ptr(void);
+uint32_t save_get_size(void);
 void save_set_data(const uint8_t *data, uint32_t size);
 
 #endif

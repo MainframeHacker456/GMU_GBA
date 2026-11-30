@@ -1,3 +1,4 @@
+#include <string.h>
 #include "arm.h"
 #include "arm_mem.h"
 
@@ -367,11 +368,13 @@ static void eeprom_write(uint32_t address, uint8_t offset, uint8_t value) {
 
         eeprom_used = true;
         save_dirty = true;
+        save_write_seq++;
     }
 }
 
 static void flash_write(uint32_t address, uint8_t value) {
     save_dirty = true;
+    save_write_seq++;
     if (flash_mode == WRITE) {
         flash[flash_bank | (address & 0xffff)] = value;
 
@@ -510,14 +513,58 @@ void arm_write_s(uint32_t address, uint32_t value) {
 }
 
 bool save_dirty = false;
+uint32_t save_write_seq = 0;
 
-uint8_t* save_get_ptr() {
+void save_init(void) {
+    memset(eeprom, 0xff, 0x2000);
+    memset(sram,   0xff, 0x10000);
+    memset(flash,  0xff, 0x20000);
+
+    flash_bank = 0;
+    flash_mode = IDLE;
+    flash_id_mode = false;
+    flash_used = false;
+    eeprom_used = false;
+    eeprom_read = false;
+    eeprom_idx = 0;
+    eeprom_addr = 0;
+    eeprom_addr_read = 0;
+    save_dirty = false;
+    save_write_seq = 0;
+}
+
+void save_detect_type(void) {
+    if (cart_rom_size < 10) return;
+
+    for (uint32_t i = 0; i + 10 <= (uint32_t)cart_rom_size; i += 4) {
+        if (memcmp(rom + i, "FLASH1M_V", 9) == 0 ||
+            memcmp(rom + i, "FLASH512_V", 10) == 0 ||
+            memcmp(rom + i, "FLASH_V", 7) == 0) {
+            flash_used = true;
+            eeprom_used = false;
+            return;
+        }
+        if (memcmp(rom + i, "EEPROM_V", 8) == 0) {
+            eeprom_used = true;
+            flash_used = false;
+            return;
+        }
+        if (memcmp(rom + i, "SRAM_V", 6) == 0 ||
+            memcmp(rom + i, "SRAM_F_V", 8) == 0) {
+            flash_used = false;
+            eeprom_used = false;
+            return;
+        }
+    }
+}
+
+uint8_t* save_get_ptr(void) {
     if (flash_used) return flash;
     if (eeprom_used) return eeprom;
     return sram;
 }
 
-uint32_t save_get_size() {
+uint32_t save_get_size(void) {
     if (flash_used) return 0x20000;  // 128 KB
     if (eeprom_used) return 0x2000;  // 8 KB
     return 0x10000;                  // 64 KB SRAM
@@ -525,16 +572,21 @@ uint32_t save_get_size() {
 
 void save_set_data(const uint8_t *data, uint32_t size) {
     if (!data || size == 0) return;
-    if (size > 0x10000) {
+
+    if (flash_used || size > 0x10000) {
         flash_used = true;
         uint32_t to_copy = size > 0x20000 ? 0x20000 : size;
-        for (uint32_t i = 0; i < to_copy; i++) flash[i] = data[i];
-    } else if (size <= 0x2000 && !flash_used) {
+        memcpy(flash, data, to_copy);
+    } else if (eeprom_used || size <= 0x2000) {
         eeprom_used = true;
-        for (uint32_t i = 0; i < size; i++) eeprom[i] = data[i];
+        uint32_t to_copy = size > 0x2000 ? 0x2000 : size;
+        memcpy(eeprom, data, to_copy);
     } else {
         uint32_t to_copy = size > 0x10000 ? 0x10000 : size;
-        for (uint32_t i = 0; i < to_copy; i++) sram[i] = data[i];
+        memcpy(sram, data, to_copy);
+        // Also seed first 64 KB of flash in case a 64 KB Flash ROM lacks an SDK tag
+        memcpy(flash, data, to_copy);
     }
+
     save_dirty = false;
 }
