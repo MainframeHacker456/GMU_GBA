@@ -714,6 +714,9 @@ int main(int argc, char *argv[]) {
 
     // 6. Main Emulation Loop
     bool running = true;
+    //ADDED----------
+    bool fullscreen = false;
+    //ADDED----------
     uint32_t last_save_seq = 0;
     int save_flush_timer = 0;
     while (running) {
@@ -836,6 +839,21 @@ int main(int argc, char *argv[]) {
                 else if (sym == key_mappings[GBA_BIND_DOWN])   key_input.w &= ~BTN_D;
                 else if (sym == key_mappings[GBA_BIND_LEFT])   key_input.w &= ~BTN_L;
                 else if (sym == key_mappings[GBA_BIND_RIGHT])  key_input.w &= ~BTN_R;
+                //ADDED----------
+                else if (sym == SDLK_F11) {
+                    fullscreen = !fullscreen;
+                    if(fullscreen)
+                    {
+                        SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+                    }
+                    else
+                    {
+                        SDL_SetWindowFullscreen(window, 0);
+                        SDL_SetWindowSize(window, GBA_WIDTH * SCALE, GBA_HEIGHT * SCALE);
+                        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+                    }
+                }
+                //ADDED----------
                 else if (sym == SDLK_ESCAPE) {
                     if (is_remapping) {
                         is_remapping = false;
@@ -978,8 +996,15 @@ int main(int argc, char *argv[]) {
 
         // Draw to window
         SDL_RenderClear(renderer);
+        //scale the framebuffer to fill the entire window
         SDL_RenderCopy(renderer, texture, NULL, NULL);
         SDL_RenderPresent(renderer);
+
+        //ADDED----------
+        SDL_RenderSetLogicalSize(renderer, GBA_WIDTH, GBA_HEIGHT);
+        //may leave black borders because preserves GBA pixel proportions
+        SDL_RenderSetIntegerScale(renderer, SDL_TRUE);
+        //ADDED----------
 
         // Flush in-game save to .sav file ~1 second after writes settle
         if (save_dirty) {
