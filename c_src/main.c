@@ -54,6 +54,9 @@
 #define GBA_HEIGHT 160
 #define SCALE      3   // Window will open at 720x480
 
+// Value for running the game at 59.7 Hz, used in fast forwarding
+#define GBA_FRAME_SECONDS  (280896.0 / 16777216.0)
+
 // Controller Mappings stored as enum
 typedef enum {
     GBA_BIND_A = 0,
@@ -126,6 +129,25 @@ static void save_controller_mapping(sqlite3 *db);
 static void load_controller_mapping(sqlite3 *db);
 static void save_keyboard_mapping(sqlite3 *db);
 static void load_keyboard_mapping(sqlite3 *db);
+
+// Puts a checkmark next to active speed in speed dropdown menu
+
+static int speed_multiplier = 1;
+
+#ifdef _WIN32
+static void update_speed_menu(HWND hwnd) {
+
+    HMENU bar = GetMenu(hwnd);
+    if (!bar) { return; }
+
+    HMENU speed_menu = GetSubMenu(bar, 0); // "Speed" is the first popup on the bar
+    if (!speed_menu) { return; }
+
+    CheckMenuRadioItem(speed_menu, ID_2X_SPEED, ID_1X_SPEED,
+                       speed_multiplier == 2 ? ID_2X_SPEED : ID_1X_SPEED,
+                       MF_BYCOMMAND);
+}
+#endif
 
 #ifdef _WIN32
 // Searches for connected gamepads and opens the first one
@@ -226,6 +248,7 @@ static void create_menu(SDL_Window *window) {
     AppendMenu(hEmuMenu, MF_STRING, ID_1X_SPEED, "&1x Speed");
     AppendMenu(hEmuMenu, MF_STRING, ID_2X_SPEED, "&2x Speed");
     AppendMenu(hMenuBar, MF_POPUP, (UINT_PTR)hEmuMenu, "&Speed");
+    CheckMenuRadioItem(hEmuMenu, ID_2X_SPEED, ID_1X_SPEED, ID_1X_SPEED, MF_BYCOMMAND);
 
     AppendMenu(hCtrlMenu, MF_STRING, ID_CTRL_SETUP, "&Configure Controller...");
     AppendMenu(hCtrlMenu, MF_SEPARATOR, 0, NULL);
@@ -682,7 +705,7 @@ int main(int argc, char *argv[]) {
     SDL_Renderer *renderer = SDL_CreateRenderer(
         window,
         -1,
-        SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC
+        SDL_RENDERER_ACCELERATED
     );
 
     // 32-bit streaming texture for the 240x160 GBA framebuffer
@@ -719,6 +742,14 @@ int main(int argc, char *argv[]) {
     //ADDED----------
     uint32_t last_save_seq = 0;
     int save_flush_timer = 0;
+
+    // Timing setup, takes the SDL clock and converts to a usable tickrate
+
+    const uint64_t perf_freq   = SDL_GetPerformanceFrequency();
+    const uint64_t frame_ticks = (uint64_t)(GBA_FRAME_SECONDS * (double)perf_freq);
+    uint64_t next_frame_time   = SDL_GetPerformanceCounter();
+    int last_speed = speed_multiplier;
+
     while (running) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -970,10 +1001,14 @@ int main(int argc, char *argv[]) {
                             break;
 
                         case ID_1X_SPEED:
+                            speed_multiplier = 1;
+                            update_speed_menu(event.syswm.msg -> msg.win.hwnd);
                             printf("[Speed] 1x Speed selected\n");
                             break;
 
                         case ID_2X_SPEED:
+                            speed_multiplier = 2;
+                            update_speed_menu(event.syswm.msg -> msg.win.hwnd);
                             printf("[Speed] 2x Speed selected\n");
                             break;
 
@@ -986,11 +1021,23 @@ int main(int argc, char *argv[]) {
 #endif
         }
 
+        int speed = speed_multiplier;
+
+        // Change the clock if the speed was updated
+
+        if (speed != last_speed) {
+            
+            next_frame_time = SDL_GetPerformanceCounter();
+            last_speed = speed;
+        }
+
         // Render one full GBA video frame (scanlines 0 through 227)
         void *pixels = NULL;
         int pitch = 0;
         if (SDL_LockTexture(texture, NULL, &pixels, &pitch) == 0) {
-            gba_step_frame(pixels);
+
+            for (int i = 0; i < speed; i++) { gba_step_frame(pixels); }
+
             SDL_UnlockTexture(texture);
         }
 
@@ -1019,8 +1066,14 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // Cap frame rate to ~60 FPS (16 ms per frame)
-        SDL_Delay(16);
+        // Checks frame time vs deadline to determine if machine should "sleep" or immediately start rendering next frame.
+
+        next_frame_time += frame_ticks;
+        uint64_t now = SDL_GetPerformanceCounter();
+
+        if (now < next_frame_time) { SDL_Delay((uint32_t)((next_frame_time - now) * 1000 / perf_freq)); }
+        
+        else if (now - next_frame_time > perf_freq / 10) { next_frame_time = now; }
     }
 
     // Flush any pending save data before exit
